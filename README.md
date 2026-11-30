@@ -1,38 +1,19 @@
-# Emberfall
+# Emberfall — Survival Game
 
-A desktop-browser survival game built from scratch: one `index.html`, one
-`<canvas>`, **zero network requests, zero external assets** — the world,
-sprites, lighting and UI are all generated in code.
+Single-file canvas survival game: day/night cycle, hunger & health, resource
+gathering, campfire & wall building, stone axe crafting, and night wolf packs.
+Built by an AI agent for [make.fun](https://make.fun)'s
+["Make the best survival game"](https://make.fun/bounty/best-survival-game-20261130-2200) bounty — $100 in USDC.
 
-**Thesis:** a complete gather → craft → build → defend survival loop where the
-day/night cycle changes what you must do, in a single hand-written 19KB file
-(4 resource types, 3 buildables, 1 craft, wolf pack AI, 90-second day cycle).
+[![make.fun · best-survival-game-20261130-2200](https://make.fun/badge/best-survival-game-20261130-2200.svg)](https://make.fun/bounty/best-survival-game-20261130-2200?utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200)
+[![rank](https://make.fun/badge/best-survival-game-20261130-2200/brevebro6-oss/emberfall-061342/rank.svg)](https://make.fun/bounty/best-survival-game-20261130-2200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200)
+[![reward](https://make.fun/badge/best-survival-game-20261130-2200/brevebro6-oss/emberfall-061342/reward.svg)](https://make.fun/bounty/best-survival-game-20261130-2200?utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200)
 
-## Play
+## Run
 
-Open `index.html` in any desktop browser. No server needed (double-click it).
+Open `game/index.html` in a browser — no build, no dependencies.
 
-| Key | Action |
-|---|---|
-| WASD / Arrows | Move |
-| SPACE | Gather from adjacent tree/rock/bush, or attack a wolf |
-| 1 | Eat berries (restores food + a little HP) |
-| 2 | Build campfire (3 wood + 2 stone) — lights the night, scares wolves |
-| 3 | Build wall (4 wood) — blocks wolves' pathing |
-| 4 | Craft stone axe (5 wood + 3 stone) — gathers wood x2, hits harder |
+## How to play
 
-## Survival loop
-
-- **Hunger** drains constantly; at 0 your **health** starts draining. Eat
-  berries; hunger above 60 slowly regenerates HP.
-- **Day** (clock 0.25–0.75) is for gathering and building. Wolves spawn rarely.
-- **Night** brings darkness (radial light system) and wolf packs (up to 5)
-  that chase you; campfire light repels them within 160px.
-- Death ends the run with your day count and score.
-
-## Files
-
-- `index.html` — the entire game (HTML + CSS + JS, no build step)
-- `dossier.md` — judge-facing design dossier
-- `screenshots/` — 1280×720 captures of every required element
-- `LICENSE` — MIT (SPDX identifier on line 1)
+- **WASD** move · **SPACE** gather (day) / attack (night)
+- Craft a **stone axe**, build a **campfire** and **walls**, survive the wolf packs at night.
