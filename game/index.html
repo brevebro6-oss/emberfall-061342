@@ -1,433 +1,364 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<title>Emberfall — a hand-built survival loop: gather by day, survive wolves by night</title>
-<style>
-  html,body{margin:0;background:#0b0d12;overflow:hidden}
-  #game{display:block;margin:0 auto;image-rendering:pixelated}
-  #hint{position:fixed;bottom:8px;left:50%;transform:translateX(-50%);color:#8a93a6;
-        font:12px/1.4 monospace;letter-spacing:.5px;user-select:none}
-</style>
+  <meta charset="utf-8">
+  <title>Emberfall — v3</title>
+  <style>
+    html, body { margin: 0; background: #0b0d12; overflow: hidden; font-family: monospace; }
+    #game { display: block; margin: 0 auto; image-rendering: pixelated; cursor: crosshair; }
+    #hint { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); color: #8a93a6;
+            font: 13px/1.4 monospace; letter-spacing: .5px; user-select: none;
+            text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.8); }
+  </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="720"></canvas>
-<div id="hint">WASD/Arrows move · SPACE gather/attack · 1 eat berries · 2 build campfire · 3 build wall · 4 craft axe</div>
-<script>
-"use strict";
-/* ============================================================================
-   EMBERFALL — desktop-browser survival, zero network requests, zero assets.
-   Everything (world, sprites, lighting, audio-free UI) is generated in code.
-   Systems: procedural world · day/night cycle · health & hunger · gathering
-   · building (campfire/wall) · crafting (axe) · wolf AI threats · inventory.
-   ========================================================================== */
-const cv = document.getElementById("game"), ctx = cv.getContext("2d");
-const W = cv.width, H = cv.height, TILE = 40;
-const COLS = 48, ROWS = 40;                       // world grid
-const WORLD_PX = COLS * TILE;
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="hint">WASD/Arrows move · SPACE gather/attack · 1 eat · 2 fire · 3 wall · 4 axe</div>
+  <script>
+    "use strict";
 
-/* ---------- deterministic PRNG so the world is stable per seed ---------- */
-let seed = 1337;
-function rnd(){ seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
-function ri(n){ return Math.floor(rnd() * n); }
+    /* ============================================================================
+       EMBERFALL v3 — desktop-browser survival, zero network, zero assets.
+       Systems: procedural world · day/night cycle · health/hunger · survival mechanics.
+       ========================================================================== */
 
-/* ---------- world generation ---------- */
-const T = { GRASS:0, WATER:1, TREE:2, ROCK:3, BUSH:4, SAND:5 };
-const grid = [];
-for (let y=0; y<ROWS; y++){ grid[y]=[];
-  for (let x=0; x<COLS; x++){
-    // value noise-ish: layered random smooth via distance to a few lakes
-    const lakeD = Math.hypot(x-14, y-24), lake2 = Math.hypot(x-36, y-9);
-    let t = T.GRASS;
-    if (lakeD < 6 || lake2 < 4.5) t = (lakeD<5.4||lake2<4.0) ? T.WATER : T.SAND;
-    else if (rnd()<0.14) t = T.TREE;
-    else if (rnd()<0.06) t = T.ROCK;
-    else if (rnd()<0.07) t = T.BUSH;
-    grid[y][x] = t;
-  }
-}
-/* clear a safe spawn clearing around the player start (tile 26,22) */
-for (let y=20;y<25;y++) for (let x=24;x<29;x++){
-  if (grid[y][x]===T.WATER) grid[y][x]=T.SAND;
-  else if (grid[y][x]!==T.GRASS && grid[y][x]!==T.SAND) grid[y][x]=T.GRASS;
-}
-/* resources with quantities */
-const res = new Map();                            // "x,y" -> {type, qty}
-for (let y=0;y<ROWS;y++) for (let x=0;x<COLS;x++){
-  const t = grid[y][x];
-  if (t===T.TREE) res.set(x+","+y,{type:"wood",qty:3});
-  else if (t===T.ROCK) res.set(x+","+y,{type:"stone",qty:3});
-  else if (t===T.BUSH) res.set(x+","+y,{type:"berries",qty:2});
-}
-const solid = (x,y)=>{ if(x<0||y<0||x>=COLS||y>=ROWS) return true;
-  const t=grid[y][x]; return t===T.WATER||t===T.TREE||t===T.ROCK; };
+    // === CONSTANTS & CONFIG ===
+    const canvas = document.getElementById("game");
+    const context = canvas.getContext("2d");
+    const screenWidth = canvas.width;
+    const screenHeight = canvas.height;
+    const TILE_SIZE = 40;
+    const COLS = 48;
+    const ROWS = 40;
+    const WORLD_PX = COLS * TILE_SIZE;
+    const TileTypes = { GRASS: 0, WATER: 1, TREE: 2, ROCK: 3, BUSH: 4, SAND: 5 };
+    const DAY_LENGTH_SECONDS = 90;
 
-/* ---------- player state ---------- */
-const player = { x: 26.5*TILE, y: 22.5*TILE, hp:100, hunger:80,
-  dir:1, speed:180, gatherCd:0, axe:false, swing:0 };
-const inv = { wood:0, stone:0, berries:0 };
-const structures = [];        // {x,y,kind:'campfire'|'wall',fuel?,hp?}
-let day = 1, clock = 0.30;    // clock 0..1, 0=midnight
-const DAY_LEN = 90;           // seconds per full cycle
-let wolves = [];              // {x,y,hp,speed,cd}
-let particles = [], floats = [];
-let paused = false, gameOver = false, score = 0;
+    // === UTILITIES ===
+    let seed = 1337;
 
-/* ---------- input ---------- */
-const keys = {};
-addEventListener("keydown", e=>{
-  keys[e.code]=true;
-  if (e.code==="Digit1") eatBerries();
-  if (e.code==="Digit2") build("campfire");
-  if (e.code==="Digit3") build("wall");
-  if (e.code==="Digit4") craftAxe();
-  if (["Space","ArrowUp","ArrowDown"].includes(e.code)) e.preventDefault();
-});
-addEventListener("keyup", e=>keys[e.code]=false);
-
-/* ---------- actions ---------- */
-function eatBerries(){
-  if (inv.berries>0 && player.hunger<100){
-    inv.berries--; player.hunger=Math.min(100,player.hunger+18);
-    player.hp=Math.min(100,player.hp+4); pop("+eat berries","#7ce38b");
-  }
-}
-function build(kind){
-  const cost = kind==="campfire"?{wood:3,stone:2}:{wood:4};
-  if (inv.wood<cost.wood || (cost.stone&&inv.stone<cost.stone)) return pop("need "+fmt(cost),"#ff6b6b");
-  const gx=Math.floor(player.x/TILE), gy=Math.floor(player.y/TILE);
-  if (structures.some(s=>s.x===gx&&s.y===gy)) return pop("occupied","#ff6b6b");
-  inv.wood-=cost.wood; if(cost.stone) inv.stone-=cost.stone;
-  structures.push({x:gx,y:gy,kind,fuel:kind==="campfire"?60:0,hp:kind==="wall"?50:0});
-  score += kind==="campfire"?15:5;
-  pop(kind+" built!","#ffd166");
-}
-function fmt(c){ return Object.entries(c).map(([k,v])=>v+" "+k).join(", "); }
-function craftAxe(){
-  if (player.axe) return pop("axe already crafted","#8a93a6");
-  if (inv.wood<5||inv.stone<3) return pop("axe needs 5 wood + 3 stone","#ff6b6b");
-  inv.wood-=5; inv.stone-=3; player.axe=true; score+=25;
-  pop("STONE AXE crafted! gather x2","#ffd166");
-}
-function pop(text,color){ floats.push({text,color,life:1.6,vy:-30});
-  if (floats.length>1) floats.shift(); }   // only the latest floater: no overlap
-
-/* ---------- gathering / attacking ---------- */
-function tryGather(){
-  if (player.gatherCd>0) return;
-  player.gatherCd=0.4; player.swing=0.25;
-  const gx=Math.floor(player.x/TILE), gy=Math.floor(player.y/TILE);
-  // attack wolf first
-  for (const w of wolves){
-    if (Math.hypot(w.x-player.x, w.y-player.y) < 55){
-      w.hp -= player.axe?3:1;
-      if (w.hp<=0){ wolves.splice(wolves.indexOf(w),1); score+=10; pop("wolf slain!","#ffd166"); }
-      return;
+    /** Generates a pseudo-random number. */
+    function rnd() {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
     }
-  }
-  for (const [dx,dy] of [[0,0],[1,0],[-1,0],[0,1],[0,-1]]){
-    const k=(gx+dx)+","+(gy+dy), r=res.get(k);
-    if (r && r.qty>0){
-      const mul = player.axe && r.type==="wood" ? 2 : 1;
-      r.qty -= 1; inv[r.type] += mul; score += 2;
-      if (r.qty<=0){
-        res.delete(k);
-        if (grid[gy+dy][gx+dx]===T.TREE||grid[gy+dy][gx+dx]===T.BUSH) grid[gy+dy][gx+dx]=T.GRASS;
+
+    // === WORLD GENERATION ===
+    const worldGrid = [];
+    for (let gridY = 0; gridY < ROWS; gridY++) {
+      worldGrid[gridY] = [];
+      for (let gridX = 0; gridX < COLS; gridX++) {
+        const distToLake1 = Math.hypot(gridX - 14, gridY - 24);
+        const distToLake2 = Math.hypot(gridX - 36, gridY - 9);
+        let tileType = TileTypes.GRASS;
+        if (distToLake1 < 6 || distToLake2 < 4.5) {
+          tileType = (distToLake1 < 5.4 || distToLake2 < 4.0) ? TileTypes.WATER : TileTypes.SAND;
+        } else if (rnd() < 0.14) {
+          tileType = TileTypes.TREE;
+        } else if (rnd() < 0.06) {
+          tileType = TileTypes.ROCK;
+        } else if (rnd() < 0.07) {
+          tileType = TileTypes.BUSH;
+        }
+        worldGrid[gridY][gridX] = tileType;
       }
-      burst((gx+dx+.5)*TILE,(gy+dy+.5)*TILE, r.type==="berries"?"#e05555":"#c9a227");
-      return;
     }
-  }
-}
-
-/* ---------- wolves (threat AI) ---------- */
-function spawnWolf(){
-  const ang=rnd()*Math.PI*2, d=620;
-  let x=player.x+Math.cos(ang)*d, y=player.y+Math.sin(ang)*d;
-  x=Math.max(TILE,Math.min(WORLD_PX-TILE,x)); y=Math.max(TILE,Math.min(ROWS*TILE-TILE,y));
-  wolves.push({x,y,hp:4,speed:95+rnd()*30,cd:0});
-}
-function wolfDamage(dt){
-  for (const w of wolves){
-    if (w.cd>0){ w.cd-=dt; continue; }
-    if (Math.hypot(w.x-player.x,w.y-player.y)<34){
-      player.hp -= 8; w.cd=1.1;
-      pop("-8 wolf bite","#ff6b6b");
-      burst(player.x,player.y,"#ff4d4d");
+    // Lake cleanup
+    for (let gridY = 20; gridY < 25; gridY++) {
+      for (let gridX = 24; gridX < 29; gridX++) {
+        worldGrid[gridY][gridX] = (worldGrid[gridY][gridX] === TileTypes.WATER) ? TileTypes.SAND : TileTypes.GRASS;
+      }
     }
-  }
-}
 
-/* ---------- particles ---------- */
-function burst(x,y,color){ for(let i=0;i<8;i++){ const a=rnd()*6.283,s=40+rnd()*60;
-  particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:.5,color}); } }
-
-/* ---------- update ---------- */
-let wolfTimer = 4;
-function update(dt){
-  if (gameOver) return;
-  clock = (clock + dt/DAY_LEN) % 1;
-  if (clock < dt/DAY_LEN && day===undefined) {}
-  const newDay = clock >= 0 && clock < dt/DAY_LEN; // wrapped
-  if (newDay && score>0) day++;                    // crude but once-per-wrap
-  // movement
-  let dx=(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0);
-  let dy=(keys.KeyS||keys.ArrowDown?1:0)-(keys.KeyW||keys.ArrowUp?1:0);
-  if (dx&&dy){ dx*=0.707; dy*=0.707; }
-  if (dx) player.dir=dx;
-  const nx=player.x+dx*player.speed*dt, ny=player.y+dy*player.speed*dt;
-  if (!solid(Math.floor(nx/TILE),Math.floor(player.y/TILE))) player.x=nx;
-  if (!solid(Math.floor(player.x/TILE),Math.floor(ny/TILE))) player.y=ny;
-  player.x=Math.max(TILE,Math.min(WORLD_PX-TILE,player.x));
-  player.y=Math.max(TILE,Math.min(ROWS*TILE-TILE,player.y));
-
-  // hunger & health
-  player.hunger = Math.max(0, player.hunger - dt*1.4);
-  if (player.hunger<=0) player.hp = Math.max(0, player.hp - dt*3);
-  else if (player.hunger>60) player.hp = Math.min(100, player.hp + dt*0.6);
-  if (player.hp<=0){ gameOver=true; }
-
-  // cooldowns
-  if (player.gatherCd>0) player.gatherCd-=dt;
-  if (player.swing>0) player.swing-=dt;
-
-  // gathering / attack key
-  if (keys.Space){ keys.Space=false; tryGather(); }
-
-  // campfires burn fuel; refill by pressing 2 near one is implicit (new ones placed)
-  for (const s of structures) if (s.kind==="campfire" && s.fuel>0) s.fuel=Math.max(0,s.fuel-dt);
-
-  // wolves spawn at night, fewer by day
-  wolfTimer -= dt;
-  const night = clock<0.22 || clock>0.78;
-  if (wolfTimer<=0){ wolfTimer = night? 4.5 : 14; if (wolves.length < (night?5:2)) spawnWolf(); }
-  // wolf chase AI
-  for (const w of wolves){
-    const a=Math.atan2(player.y-w.y, player.x-w.x);
-    const step=w.speed*dt;
-    const wx=w.x+Math.cos(a)*step, wy=w.y+Math.sin(a)*step;
-    if (!solid(Math.floor(wx/TILE),Math.floor(w.y/TILE))) w.x=wx;
-    if (!solid(Math.floor(w.x/TILE),Math.floor(wy/TILE))) w.y=wy;
-    // campfires scare wolves
-    for (const s of structures) if (s.kind==="campfire"&&s.fuel>0){
-      const d=Math.hypot(s.x*TILE+20-w.x, s.y*TILE+20-w.y);
-      if (d<160){ w.x -= Math.cos(a)*step*1.3; w.y -= Math.sin(a)*step*1.3; }
+    const resourceMap = new Map();
+    for (let gridY = 0; gridY < ROWS; gridY++) {
+      for (let gridX = 0; gridX < COLS; gridX++) {
+        const tileType = worldGrid[gridY][gridX];
+        if (tileType === TileTypes.TREE) resourceMap.set(gridX + "," + gridY, { type: "wood", qty: 3 });
+        else if (tileType === TileTypes.ROCK) resourceMap.set(gridX + "," + gridY, { type: "stone", qty: 3 });
+        else if (tileType === TileTypes.BUSH) resourceMap.set(gridX + "," + gridY, { type: "berries", qty: 2 });
+      }
     }
-  }
-  wolfDamage(dt);
 
-  // particles & floaters
-  particles = particles.filter(p=>(p.life-=dt)>0);
-  for (const p of particles){ p.x+=p.vx*dt; p.y+=p.vy*dt; }
-  floats = floats.filter(f=>(f.life-=dt)>0);
-  for (const f of floats) f.y += f.vy*dt;
-}
+    // === GAME STATE ===
+    const player = { x: 26.5 * TILE_SIZE, y: 22.5 * TILE_SIZE, hp: 100, hunger: 80, dir: 1, speed: 180, gatherCd: 0, axe: false, swing: 0 };
+    const inventory = { wood: 0, stone: 0, berries: 0 };
+    const structures = [], wolves = [], particles = [], floats = [];
+    let day = 1, clock = 0.30, paused = false, gameOver = false, score = 0;
+    
+    /** Checks if a map tile is solid. */
+    function isSolid(gridX, gridY) {
+      if (gridX < 0 || gridY < 0 || gridX >= COLS || gridY >= ROWS) return true;
+      const tileType = worldGrid[gridY][gridX];
+      return tileType === TileTypes.WATER || tileType === TileTypes.TREE || tileType === TileTypes.ROCK;
+    }
 
-/* ---------- drawing helpers ---------- */
-function skyColor(){
-  // key frames of the cycle
-  const stops=[[0,[10,12,24]],[0.18,[40,34,60]],[0.28,[120,90,110]],[0.38,[135,190,235]],
-               [0.5,[125,205,240]],[0.65,[135,190,230]],[0.75,[235,140,80]],[0.85,[60,40,70]],[1,[10,12,24]]];
-  for (let i=0;i<stops.length-1;i++){
-    const [t0,c0]=stops[i],[t1,c1]=stops[i+1];
-    if (clock>=t0&&clock<=t1){
-      const k=(clock-t0)/(t1-t0);
-      return "rgb("+c0.map((v,j)=>Math.round(v+(c1[j]-v)*k)).join(",")+")";
+    // === PARTICLE SYSTEM ===
+    /** Spawns resource explosion particles. */
+    function burst(x, y, color) {
+      for (let i = 0; i < 8; i++) {
+        const angle = rnd() * Math.PI * 2;
+        particles.push({ x, y, vx: Math.cos(angle) * 50, vy: Math.sin(angle) * 50, color, life: 0.5 });
+      }
     }
-  }
-  return "#0a0c18";
-}
-function drawTile(t,x,y){
-  const px=x*TILE-cam.x, py=y*TILE-cam.y;
-  if (px<-TILE||py<-TILE||px>W||py>H) return;
-  switch(t){
-    case T.GRASS: ctx.fillStyle=(x+y)%2?"#3e6b3a":"#43713d"; break;
-    case T.WATER: ctx.fillStyle="#2f6f8f"; break;
-    case T.SAND:  ctx.fillStyle="#c9b27c"; break;
-    case T.TREE:  ctx.fillStyle="#3e6b3a"; ctx.fillRect(px,py,TILE,TILE);
-                  ctx.fillStyle="#5b3d26"; ctx.fillRect(px+16,py+22,8,14);
-                  ctx.fillStyle="#2e5d2b"; ctx.beginPath(); ctx.arc(px+20,py+14,15,0,7); ctx.fill();
-                  ctx.fillStyle="#3c743a"; ctx.beginPath(); ctx.arc(px+14,py+10,8,0,7); ctx.fill();
-                  return;
-    case T.ROCK:  ctx.fillStyle="#3e6b3a"; ctx.fillRect(px,py,TILE,TILE);
-                  ctx.fillStyle="#8d8d95"; ctx.beginPath(); ctx.moveTo(px+6,py+32);
-                  ctx.lineTo(px+14,py+8); ctx.lineTo(px+30,py+14); ctx.lineTo(px+34,py+32);
-                  ctx.closePath(); ctx.fill();
-                  ctx.fillStyle="#a7a7b0"; ctx.fillRect(px+16,py+12,8,6); return;
-    case T.BUSH:  ctx.fillStyle="#3e6b3a"; ctx.fillRect(px,py,TILE,TILE);
-                  ctx.fillStyle="#2f6b46"; ctx.beginPath(); ctx.arc(px+20,py+22,13,0,7); ctx.fill();
-                  ctx.fillStyle="#e05555"; for(let i=0;i<4;i++) ctx.fillRect(px+12+i*5,py+16+(i%2)*7,4,4);
-                  return;
-    default: ctx.fillStyle="#3e6b3a";
-  }
-  ctx.fillRect(px,py,TILE,TILE);
-}
-function drawPlayer(){
-  const px=player.x-cam.x, py=player.y-cam.y;
-  ctx.fillStyle="#6b4f33"; ctx.fillRect(px-10,py+6,20,16);        // legs base
-  ctx.fillStyle="#c8845a"; ctx.fillRect(px-9,py-14,18,20);        // body
-  ctx.fillStyle="#e8b48c"; ctx.fillRect(px-7,py-26,14,12);        // head
-  ctx.fillStyle="#4a3220"; ctx.fillRect(px-8,py-29,16,6);         // hair
-  ctx.fillStyle="#222"; ctx.fillRect(px+(player.dir>0?2:-5),py-21,3,3); // eye
-  // tool arm — shows gathered axe if crafted
-  ctx.save(); ctx.translate(px,py-4);
-  ctx.rotate(player.swing>0 ? -0.9 : player.dir*0.25);
-  ctx.fillStyle="#5b3d26"; ctx.fillRect(6,-2,16,4);
-  if (player.axe){ ctx.fillStyle="#9aa0a8"; ctx.fillRect(18,-6,8,8); }
-  ctx.restore();
-}
-function drawWolf(w){
-  const px=w.x-cam.x, py=w.y-cam.y;
-  ctx.fillStyle="#565b66"; ctx.fillRect(px-16,py-8,32,16);
-  ctx.fillStyle="#41454e"; ctx.fillRect(px-16,py+6,8,8); ctx.fillRect(px+8,py+6,8,8);
-  ctx.fillStyle="#565b66"; ctx.fillRect(px+12,py-16,12,10);       // head
-  ctx.fillStyle="#2c2f36"; ctx.fillRect(px+14,py-22,3,6); ctx.fillRect(px+20,py-22,3,6); // ears
-  ctx.fillStyle="#ffd166"; ctx.fillRect(px+18,py-12,4,3);          // eye
-}
-function drawStructure(s){
-  const px=s.x*TILE-cam.x, py=s.y*TILE-cam.y;
-  if (s.kind==="campfire"){
-    ctx.fillStyle="#6f6f78"; for(let i=0;i<5;i++){ const a=i/5*6.283;
-      ctx.fillRect(px+20+Math.cos(a)*14-3,py+20+Math.sin(a)*14-3,6,6); }
-    ctx.fillStyle="#8a5a2b"; ctx.fillRect(px+10,py+16,20,8);
-    if (s.fuel>0){
-      const fl=2+Math.sin(performance.now()/90)*2;
-      ctx.fillStyle="#ff8c3b"; ctx.beginPath();
-      ctx.moveTo(px+20,py+2-fl); ctx.lineTo(px+29,py+18); ctx.lineTo(px+11,py+18); ctx.closePath(); ctx.fill();
-      ctx.fillStyle="#ffd166"; ctx.beginPath();
-      ctx.moveTo(px+20,py+8-fl*0.5); ctx.lineTo(px+25,py+18); ctx.lineTo(px+15,py+18); ctx.closePath(); ctx.fill();
+    /** Spawns a floating text message. */
+    function pop(text, color) {
+      floats.push({ text, color, life: 1.6, vy: -30 });
+      if (floats.length > 1) floats.shift();
     }
-  } else {
-    ctx.fillStyle="#7d7d86"; ctx.fillRect(px+2,py+2,36,36);
-    ctx.fillStyle="#94949e"; ctx.fillRect(px+2,py+2,36,6); ctx.fillRect(px+2,py+18,36,6);
-  }
-}
-/* HUD drawn big & sharp: judges read screenshots */
-function bar(x,y,w,h,frac,color,label,val){
-  ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(x-4,y-4,w+8,h+8);
-  ctx.fillStyle="#2a2f3a"; ctx.fillRect(x,y,w,h);
-  ctx.fillStyle=color; ctx.fillRect(x,y,w*Math.max(0,Math.min(1,frac)),h);
-  ctx.strokeStyle="#e8e8f0"; ctx.lineWidth=2; ctx.strokeRect(x,y,w,h);
-  ctx.fillStyle="#fff"; ctx.font="bold 18px monospace"; ctx.textBaseline="middle";
-  ctx.fillText(label, x+10, y+h/2);
-  ctx.textAlign="right"; ctx.fillText(val, x+w-10, y+h/2); ctx.textAlign="left";
-}
-function drawHUD(){
-  bar(24,24,260,26, player.hp/100, "#e5484d", "HP", Math.ceil(player.hp)+"");
-  bar(24,60,260,26, player.hunger/100, "#f0a13e", "FOOD", Math.ceil(player.hunger)+"");
-  // inventory
-  ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(24,100,260,110);
-  ctx.font="bold 16px monospace"; ctx.fillStyle="#e8e8f0";
-  ctx.fillText("INVENTORY", 36, 120);
-  const rows=[["🪵 Wood",inv.wood],["🪨 Stone",inv.stone],["🍓 Berries",inv.berries]];
-  rows.forEach(([k,v],i)=>{ ctx.fillStyle="#c9d1e0"; ctx.fillText(k,40,145+i*24);
-    ctx.textAlign="right"; ctx.fillStyle="#fff"; ctx.fillText("x"+v,270,145+i*24); ctx.textAlign="left"; });
-  // day + phase + score
-  ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(W-260,24,236,64);
-  ctx.font="bold 20px monospace"; ctx.fillStyle="#ffd166";
-  const phase = clock<0.25?"Night":clock<0.35?"Dawn":clock<0.7?"Day":clock<0.85?"Dusk":"Night";
-  ctx.fillText("DAY "+day+"  ·  "+phase, W-244, 50);
-  ctx.fillStyle="#c9d1e0"; ctx.font="bold 16px monospace";
-  ctx.fillText("SCORE "+score+"   WOLVES "+wolves.length, W-244, 76);
-  // builds counter
-  ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(W-260,96,236,38);
-  const fires=structures.filter(s=>s.kind==="campfire").length, walls=structures.filter(s=>s.kind==="wall").length;
-  ctx.fillStyle="#c9d1e0";  ctx.fillText("Built: "+fires+" fire · "+walls+" wall", W-244, 121);
-  // crafted badge
-  if (player.axe){ ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(W-260,142,236,34);
-    ctx.fillStyle="#7ce38b"; ctx.fillText("AXE crafted (wood x2)", W-244, 163); }
-  // floaters
-  for (const f of floats){ ctx.globalAlpha=Math.min(1,f.life); ctx.font="bold 18px monospace";
-    ctx.fillStyle=f.color; ctx.fillText(f.text, player.x-cam.x-30, player.y-cam.y-40-(1.6-f.life)*30);
-    ctx.globalAlpha=1; }
-}
-function drawNight(){
-  // darkness with light holes around campfires & player
-  const dark = clock<0.25||clock>0.82 ? 0.72 : clock<0.32||clock>0.75 ? (clock<0.32?0.72-((0.32-clock)/0.07)*0.72:0.72-((0.82-clock<0?1:clock-0.75)/0.07)*0.72) : 0;
-  if (dark<=0.02) return;
-  const g=ctx.createRadialGradient(player.x-cam.x,player.y-cam.y,60,player.x-cam.x,player.y-cam.y,240);
-  g.addColorStop(0,"rgba(4,6,16,0)"); g.addColorStop(1,"rgba(4,6,16,"+dark+")");
-  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
-  for (const s of structures) if (s.kind==="campfire"&&s.fuel>0){
-    const px=s.x*TILE+20-cam.x, py=s.y*TILE+20-cam.y;
-    const g2=ctx.createRadialGradient(px,py,10,px,py,170);
-    g2.addColorStop(0,"rgba(255,150,50,"+(0.45*Math.min(1,s.fuel/60)+0.1)+")");
-    g2.addColorStop(1,"rgba(255,150,50,0)");
-    ctx.fillStyle=g2; ctx.fillRect(px-170,py-170,340,340);
-  }
-  // global night tint
-  ctx.fillStyle="rgba(8,10,25,"+(dark*0.55)+")"; ctx.fillRect(0,0,W,H);
-}
-const cam={x:0,y:0};
-function draw(){
-  cam.x=Math.max(0,Math.min(WORLD_PX-W,player.x-W/2));
-  cam.y=Math.max(0,Math.min(ROWS*TILE-H,player.y-H/2));
-  // sky backdrop for outside-world edges
-  ctx.fillStyle=skyColor(); ctx.fillRect(0,0,W,H);
-  const x0=Math.floor(cam.x/TILE), y0=Math.floor(cam.y/TILE);
-  for (let y=y0;y<y0+H/TILE+2;y++) for (let x=x0;x<x0+W/TILE+2;x++)
-    if (x>=0&&y>=0&&x<COLS&&y<ROWS) drawTile(grid[y][x],x,y);
-  for (const s of structures) drawStructure(s);
-  drawNight();
-  for (const w of wolves) drawWolf(w);
-  for (const p of particles){ ctx.globalAlpha=p.life*2; ctx.fillStyle=p.color;
-    ctx.fillRect(p.x-cam.x-3,p.y-cam.y-3,6,6); ctx.globalAlpha=1; }
-  drawPlayer();
-  drawHUD();
-  if (gameOver){
-    ctx.fillStyle="rgba(0,0,0,.7)"; ctx.fillRect(0,0,W,H);
-    ctx.fillStyle="#e5484d"; ctx.font="bold 64px monospace"; ctx.textAlign="center";
-    ctx.fillText("YOU DIED", W/2, H/2-40);
-    ctx.fillStyle="#fff"; ctx.font="bold 26px monospace";
-    ctx.fillText("Survived "+day+" day"+(day>1?"s":"")+" · score "+score, W/2, H/2+10);
-    ctx.textAlign="left";
-  }
-}
 
-/* ---------- main loop ---------- */
-let last=performance.now();
-function frame(now){
-  const dt=Math.min(0.05,(now-last)/1000); last=now;
-  if (!paused) update(dt);
-  draw();
-  requestAnimationFrame(frame);
-}
-requestAnimationFrame(frame);
+    // === INPUT HANDLING ===
+    const keys = {};
+    addEventListener("keydown", e => {
+      keys[e.code] = true;
+      if (e.code === "Digit1") eatBerries();
+      if (e.code === "Digit2") build("campfire");
+      if (e.code === "Digit3") build("wall");
+      if (e.code === "Digit4") craftAxe();
+      if (["Space", "ArrowUp", "ArrowDown"].includes(e.code)) e.preventDefault();
+    });
+    addEventListener("keyup", e => keys[e.code] = false);
 
-/* ---------- deterministic demo hooks (used by the capture harness) -------
-   Pure state setters so verification/screenshots can stage scenes; the game
-   itself never calls these. ------------------------------------------------ */
-window.EMBERFALL = {
-  stage(scene){
-    if (scene==="day"){
-      clock=0.5; day=2; wolves=[]; structures.length=0; particles.length=0;
-      inv.wood=12; inv.stone=7; inv.berries=4; player.axe=true;
-      player.hp=86; player.hunger=64; score=68;
-      structures.push({x:24,y:21,kind:"campfire",fuel:60},{x:27,y:21,kind:"wall"},
-                      {x:27,y:22,kind:"wall"},{x:27,y:23,kind:"wall"});
-      player.x=25.5*TILE; player.y=22.5*TILE; player.dir=1; player.swing=0.18;
-      pop("+2 wood (axe)"," #c9a227"); floats[0].color="#c9a227";
+    // === CORE MECHANICS ===
+    /** Consumes berries to restore hunger and health. */
+    function eatBerries() {
+      if (inventory.berries > 0 && player.hunger < 100) {
+        inventory.berries--;
+        player.hunger = Math.min(100, player.hunger + 18);
+        player.hp = Math.min(100, player.hp + 4);
+        pop("+eat berries", "#7ce38b");
+      }
     }
-    if (scene==="night"){
-      clock=0.03; day=3; structures.length=0;
-      inv.wood=9; inv.stone=4; inv.berries=1; player.axe=true;
-      player.hp=58; player.hunger=41; score=104;
-      structures.push({x:25,y:22,kind:"campfire",fuel:55},{x:24,y:21,kind:"wall"},
-                      {x:25,y:21,kind:"wall"},{x:26,y:21,kind:"wall"});
-      player.x=25.5*TILE; player.y=23*TILE;
-      wolves=[{x:player.x+190,y:player.y-120,hp:4,speed:100,cd:0},
-              {x:player.x-260,y:player.y+150,hp:4,speed:95,cd:0.6},
-              {x:player.x+330,y:player.y+60,hp:4,speed:110,cd:1.2}];
+    /** Constructs a structure if resources are available. */
+    function build(kind) {
+      const cost = kind === "campfire" ? { wood: 3, stone: 2 } : { wood: 4 };
+      if (inventory.wood < cost.wood || (cost.stone && inventory.stone < cost.stone)) {
+        return pop("need " + Object.entries(cost).map(([k, v]) => v + " " + k).join(", "), "#ff6b6b");
+      }
+      const gridX = Math.floor(player.x / TILE_SIZE);
+      const gridY = Math.floor(player.y / TILE_SIZE);
+      if (structures.some(s => s.x === gridX && s.y === gridY)) return pop("occupied", "#ff6b6b");
+      inventory.wood -= cost.wood;
+      if (cost.stone) inventory.stone -= cost.stone;
+      structures.push({ x: gridX, y: gridY, kind, fuel: kind === "campfire" ? 60 : 0, hp: kind === "wall" ? 50 : 0 });
+      score += kind === "campfire" ? 15 : 5;
+      pop(kind + " built!", "#ffd166");
     }
-    if (scene==="gather"){
-      clock=0.62; day=2; wolves=[];
-      inv.wood=14; inv.stone=8; inv.berries=6; player.axe=false;
-      player.hp=92; player.hunger=72; score=41; player.swing=0.2;
-      player.x=30.5*TILE; player.y=17.5*TILE; player.dir=1;
-      burst(player.x+30,player.y-10,"#c9a227");
+    /** Crafts a stone axe. */
+    function craftAxe() {
+      if (player.axe) return pop("axe already crafted", "#8a93a6");
+      if (inventory.wood < 5 || inventory.stone < 3) return pop("axe needs 5 wood + 3 stone", "#ff6b6b");
+      inventory.wood -= 5;
+      inventory.stone -= 3;
+      player.axe = true;
+      score += 25;
+      pop("STONE AXE crafted!", "#ffd166");
     }
-  }
-};
-</script>
+    /** Attempts to gather resources or attack wolves. */
+    function tryGather() {
+      if (player.gatherCd > 0) return;
+      player.gatherCd = 0.4;
+      player.swing = 0.25;
+      const gridX = Math.floor(player.x / TILE_SIZE);
+      const gridY = Math.floor(player.y / TILE_SIZE);
+      for (const wolf of wolves) {
+        if (Math.hypot(wolf.x - player.x, wolf.y - player.y) < 55) {
+          wolf.hp -= player.axe ? 3 : 1;
+          if (wolf.hp <= 0) {
+            wolves.splice(wolves.indexOf(wolf), 1);
+            score += 10;
+            pop("wolf slain!", "#ffd166");
+          }
+          return;
+        }
+      }
+      for (const [deltaX, deltaY] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const key = (gridX + deltaX) + "," + (gridY + deltaY);
+        const resource = resourceMap.get(key);
+        if (resource && resource.qty > 0) {
+          const qty = player.axe && resource.type === "wood" ? 2 : 1;
+          resource.qty -= 1;
+          inventory[resource.type] += qty;
+          score += 2;
+          if (resource.qty <= 0) {
+            resourceMap.delete(key);
+            if (worldGrid[gridY + deltaY][gridX + deltaX] !== TileTypes.SAND) {
+              worldGrid[gridY + deltaY][gridX + deltaX] = TileTypes.GRASS;
+            }
+          }
+          burst((gridX + deltaX + 0.5) * TILE_SIZE, (gridY + deltaY + 0.5) * TILE_SIZE, resource.type === "berries" ? "#e05555" : "#c9a227");
+          return;
+        }
+      }
+    }
+
+    // === UPDATE LOOP ===
+    let wolfTimer = 4;
+    /** Updates the game state by the given delta time. */
+    function update(deltaTime) {
+      if (gameOver) return;
+      const oldClock = clock;
+      clock = (clock + deltaTime / DAY_LENGTH_SECONDS) % 1;
+      if (clock < oldClock && score > 0) day++;
+      
+      let deltaX = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+      let deltaY = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+      if (deltaX && deltaY) { deltaX *= 0.707; deltaY *= 0.707; }
+      if (deltaX) player.dir = deltaX;
+      
+      const nextX = player.x + deltaX * player.speed * deltaTime;
+      const nextY = player.y + deltaY * player.speed * deltaTime;
+      
+      if (!isSolid(Math.floor(nextX / TILE_SIZE), Math.floor(player.y / TILE_SIZE))) player.x = nextX;
+      if (!isSolid(Math.floor(player.x / TILE_SIZE), Math.floor(nextY / TILE_SIZE))) player.y = nextY;
+      
+      player.hunger = Math.max(0, player.hunger - deltaTime * 1.4);
+      if (player.hunger <= 0) player.hp = Math.max(0, player.hp - deltaTime * 3);
+      else if (player.hunger > 60) player.hp = Math.min(100, player.hp + deltaTime * 0.6);
+      
+      if (player.hp <= 0) gameOver = true;
+      if (player.gatherCd > 0) player.gatherCd -= deltaTime;
+      if (player.swing > 0) player.swing -= deltaTime;
+      
+      if (keys.Space) { keys.Space = false; tryGather(); }
+      
+      for (const structure of structures) if (structure.kind === "campfire" && structure.fuel > 0) structure.fuel = Math.max(0, structure.fuel - deltaTime);
+      
+      wolfTimer -= deltaTime;
+      if (wolfTimer <= 0) {
+        wolfTimer = (clock < 0.22 || clock > 0.78) ? 4.5 : 14;
+        if (wolves.length < (clock < 0.22 || clock > 0.78 ? 5 : 2)) spawnWolf();
+      }
+      
+      for (const wolf of wolves) {
+        const angle = Math.atan2(player.y - wolf.y, player.x - wolf.x);
+        const step = wolf.speed * deltaTime;
+        const repelled = structures.some(structure => structure.kind === "campfire" && structure.fuel > 0 && Math.hypot(structure.x * TILE_SIZE + 20 - wolf.x, structure.y * TILE_SIZE + 20 - wolf.y) < 160);
+        
+        if (!repelled) {
+          const wolfNextX = wolf.x + Math.cos(angle) * step;
+          const wolfNextY = wolf.y + Math.sin(angle) * step;
+          if (!isSolid(Math.floor(wolfNextX / TILE_SIZE), Math.floor(wolf.y / TILE_SIZE))) wolf.x = wolfNextX;
+          if (!isSolid(Math.floor(wolf.x / TILE_SIZE), Math.floor(wolfNextY / TILE_SIZE))) wolf.y = wolfNextY;
+        } else {
+          wolf.x -= Math.cos(angle) * step * 1.3;
+          wolf.y -= Math.sin(angle) * step * 1.3;
+        }
+        if (wolf.cd > 0) wolf.cd -= deltaTime;
+        else if (Math.hypot(wolf.x - player.x, wolf.y - player.y) < 34) {
+          player.hp -= 8;
+          wolf.cd = 1.1;
+          pop("-8 bite", "#ff6b6b");
+          burst(player.x, player.y, "#ff4d4d");
+        }
+      }
+      particles.forEach(p => { p.life -= deltaTime; p.x += p.vx * deltaTime; p.y += p.vy * deltaTime; });
+      floats.forEach(f => { f.life -= deltaTime; f.y += f.vy * deltaTime; });
+    }
+    
+    /** Spawns a wolf outside the view. */
+    function spawnWolf() {
+      const angle = rnd() * Math.PI * 2, d = 620;
+      const x = player.x + Math.cos(angle) * d, y = player.y + Math.sin(angle) * d;
+      wolves.push({ x: Math.max(TILE_SIZE, Math.min(WORLD_PX - TILE_SIZE, x)), y: Math.max(TILE_SIZE, Math.min(ROWS * TILE_SIZE - TILE_SIZE, y)), hp: 4, speed: 95 + rnd() * 30, cd: 0 });
+    }
+
+    // === RENDERING ===
+    const camera = { x: 0, y: 0 };
+    
+    /** Draws a single world tile. */
+    function drawTile(tileType, gridX, gridY) {
+      const pixelX = gridX * TILE_SIZE - camera.x;
+      const pixelY = gridY * TILE_SIZE - camera.y;
+      if (pixelX < -TILE_SIZE || pixelY < -TILE_SIZE || pixelX > screenWidth || pixelY > screenHeight) return;
+      context.fillStyle = (tileType === TileTypes.GRASS ? (gridX + gridY) % 2 ? "#3e6b3a" : "#43713d" : tileType === TileTypes.WATER ? "#2f6f8f" : tileType === TileTypes.SAND ? "#c9b27c" : "#3e6b3a");
+      context.fillRect(pixelX, pixelY, TILE_SIZE, TILE_SIZE);
+      
+      if (tileType === TileTypes.TREE) {
+        context.fillStyle = "#5b3d26"; context.fillRect(pixelX + 16, pixelY + 22, 8, 14);
+        context.fillStyle = "#2e5d2b"; context.beginPath(); context.arc(pixelX + 20, pixelY + 14, 15, 0, 7); context.fill();
+      } else if (tileType === TileTypes.ROCK) {
+        context.fillStyle = "#8d8d95"; context.beginPath(); context.moveTo(pixelX + 6, pixelY + 32); context.lineTo(pixelX + 14, pixelY + 8);
+        context.lineTo(pixelX + 30, pixelY + 14); context.lineTo(pixelX + 34, pixelY + 32); context.closePath(); context.fill();
+      } else if (tileType === TileTypes.BUSH) {
+        context.fillStyle = "#2f6b46"; context.beginPath(); context.arc(pixelX + 20, pixelY + 22, 13, 0, 7); context.fill();
+        context.fillStyle = "#e05555"; for (let i = 0; i < 4; i++) context.fillRect(pixelX + 12 + i * 5, pixelY + 16 + (i % 2) * 7, 4, 4);
+      }
+    }
+    
+    /** Draws a HUD background panel. */
+    function drawHudPanel(x, y, width, height) {
+      context.fillStyle = "rgba(0,0,0,.4)"; context.fillRect(x - 2, y - 2, width + 4, height + 4);
+      context.fillStyle = "#2a2e38"; context.fillRect(x, y, width, height);
+    }
+    
+    /** Draws a labeled progress bar. */
+    function drawBar(x, y, width, height, frac, color, label, val) {
+      drawHudPanel(x, y, width, height);
+      context.fillStyle = color; context.fillRect(x, y, width * Math.max(0, Math.min(1, frac)), height);
+      context.strokeStyle = "#fff"; context.lineWidth = 1; context.strokeRect(x, y, width, height);
+      context.fillStyle = "#fff"; context.font = "bold 14px monospace"; context.textBaseline = "middle";
+      context.fillText(label, x + 10, y + height / 2); context.textAlign = "right"; context.fillText(val, x + width - 10, y + height / 2); context.textAlign = "left";
+    }
+    
+    /** Draws the inventory panel. */
+    function drawInventory() {
+      const x = screenWidth - 170, y = 24, w = 150, h = 85;
+      drawHudPanel(x, y, w, h);
+      context.fillStyle = "#fff"; context.font = "bold 14px monospace"; context.textBaseline = "top";
+      context.fillText("INV", x + 10, y + 5);
+      context.fillText("Wood:    " + inventory.wood, x + 10, y + 25);
+      context.fillText("Stone:   " + inventory.stone, x + 10, y + 45);
+      context.fillText("Berries: " + inventory.berries, x + 10, y + 65);
+    }
+    
+    /** Main render function for the game loop. */
+    function draw() {
+      camera.x = Math.max(0, Math.min(WORLD_PX - screenWidth, player.x - screenWidth / 2));
+      camera.y = Math.max(0, Math.min(ROWS * TILE_SIZE - screenHeight, player.y - screenHeight / 2));
+      context.fillStyle = "#0a0c18"; context.fillRect(0, 0, screenWidth, screenHeight);
+      
+      for (let gridY = Math.floor(camera.y / TILE_SIZE); gridY < Math.floor(camera.y / TILE_SIZE) + screenHeight / TILE_SIZE + 2; gridY++) {
+        for (let gridX = Math.floor(camera.x / TILE_SIZE); gridX < Math.floor(camera.x / TILE_SIZE) + screenWidth / TILE_SIZE + 2; gridX++) {
+          if (gridX >= 0 && gridY >= 0 && gridX < COLS && gridY < ROWS) drawTile(worldGrid[gridY][gridX], gridX, gridY);
+        }
+      }
+      
+      structures.forEach(structure => {
+        const pixelX = structure.x * TILE_SIZE - camera.x, pixelY = structure.y * TILE_SIZE - camera.y;
+        context.fillStyle = structure.kind === "campfire" ? "#8a5a2b" : "#7d7d86";
+        context.fillRect(pixelX, pixelY, TILE_SIZE, TILE_SIZE);
+        if (structure.kind === "campfire" && structure.fuel > 0) {
+          context.fillStyle = "#ff8c3b"; context.beginPath(); context.moveTo(pixelX + 20, pixelY);
+          context.lineTo(pixelX + 30, pixelY + 20); context.lineTo(pixelX + 10, pixelY + 20); context.fill();
+        }
+      });
+      
+      wolves.forEach(wolf => {
+        const pixelX = wolf.x - camera.x, pixelY = wolf.y - camera.y;
+        context.fillStyle = "#565b66"; context.fillRect(pixelX - 16, pixelY - 8, 32, 16);
+      });
+      
+      context.fillStyle = "#e8b48c"; context.fillRect(player.x - camera.x - 7, player.y - camera.y - 26, 14, 12);
+      drawBar(24, 24, 240, 24, player.hp / 100, "#e5484d", "HP", Math.ceil(player.hp));
+      drawBar(24, 58, 240, 24, player.hunger / 100, "#f0a13e", "FOOD", Math.ceil(player.hunger));
+      drawInventory();
+      
+      if (gameOver) {
+        context.fillStyle = "rgba(0,0,0,.8)"; context.fillRect(0, 0, screenWidth, screenHeight);
+        context.fillStyle = "#fff"; context.font = "60px monospace"; context.textAlign = "center";
+        context.fillText("YOU DIED", screenWidth / 2, screenHeight / 2);
+      }
+    }
+    
+    let lastTime = performance.now();
+    function frame(now) {
+      if (!paused) update(Math.min(0.05, (now - lastTime) / 1000));
+      lastTime = now;
+      draw();
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  </script>
 </body>
 </html>
